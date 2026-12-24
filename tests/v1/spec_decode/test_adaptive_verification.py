@@ -41,7 +41,7 @@ def make_manager(
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
-    manager.kv_cost_ms_per_token = 0.0
+    manager.kv_cost_ms_per_token = (0.0, 0.0)
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
     manager._undrafted = None
@@ -466,10 +466,12 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
 
 
-def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
+@pytest.mark.parametrize("longest_ms", [2e-5, 3e-4], ids=["serial", "parallel"])
+def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch, longest_ms):
     """Profiling must not price extra drafts like extra requests: a request
     brings its whole KV, a draft only one more query row. The fit recovers the
-    token-count curve and the per-KV-token cost the timings were built from."""
+    token-count curve and the per-KV-token costs the timings were built from,
+    whether the GPU reads requests' KV one after another or in parallel."""
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
@@ -484,14 +486,15 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     def dense_ms(num_tokens: int) -> float:
         return 1.0 + 0.01 * num_tokens
 
-    kv_ms = 2e-5
+    total_ms = 2e-5
     batches = list(manager.batches_to_profile([8, 1024]))
     timings = []
     for batch in batches:
         num_kv_tokens = batch["num_reqs"] * batch["context_len"] + batch["num_tokens"]
+        kv_ms = max(total_ms, longest_ms / batch["num_reqs"]) * num_kv_tokens
         timings.append(
             StepTimingSample(
-                forward_ms=dense_ms(batch["num_tokens"]) + kv_ms * num_kv_tokens,
+                forward_ms=dense_ms(batch["num_tokens"]) + kv_ms,
                 drafter_ms=1.0,
                 num_target_tokens=batch["num_tokens"],
                 num_reqs=batch["num_reqs"],
@@ -517,14 +520,15 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     assert [ms for _, ms in curves["verify"]] == pytest.approx(
         [dense_ms(size) for size in sizes]
     )
-    assert curves["kv"] == pytest.approx(kv_ms)
+    assert curves["kv"] == pytest.approx((total_ms, longest_ms))
     # Eager batches must not contribute to the draft curve: keyed by request
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
     assert curves["draft"] == [(1, 1.0), (64, 1.0)]
 
 
-def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
+@pytest.mark.parametrize("kv_cost", [(2.5, 0.0), (0.0, 5.0)], ids=["total", "longest"])
+def test_kv_reads_are_a_fixed_cost_that_drafts_amortize(kv_cost):
     # The KV term is the same for every budget: on long contexts it dominates
     # the step, so drafts that would not pay for a short step pay for this one.
     manager = make_manager(
@@ -537,7 +541,7 @@ def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
     assert manager._batch_budget is not None
     assert manager._batch_budget[2] == 0
 
-    manager.kv_cost_ms_per_token = 2.5
+    manager.kv_cost_ms_per_token = kv_cost
     manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget[2] == 4
 

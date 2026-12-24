@@ -94,10 +94,10 @@ See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitation
 
 ## Tuning the cost profile
 
-At startup, each step size is timed on the fewest requests that carry its tokens, at two synthetic KV contexts: `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (8192 tokens by default) and one eighth of it. The difference between the two gives the cost per KV token read, and each served step is charged for the KV its requests actually read. Deployments serving contexts far beyond the default may want to raise it, so the KV cost is measured on reads of a similar size (this matters less for sparse attention models like DeepSeek-v4, since the cheap indexer is the main cost that scales with context length).
+At startup, each step size is timed on the fewest requests that carry its tokens, at two synthetic KV contexts: `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (8192 tokens by default) and one eighth of it. The difference between the two gives the cost per KV token read. Each served step is charged for the KV its requests actually read: for the total, or for the longest request when that costs more, since a GPU can read several requests' KV in parallel. Deployments serving contexts far beyond the default may want to raise it, so the KV cost is measured on reads of a similar size (this matters less for sparse attention models like DeepSeek-v4, since the cheap indexer is the main cost that scales with context length).
 
 ```bash
 export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
 
-The KV cost is one linear term over all KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
+The KV cost is linear in the number of KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
